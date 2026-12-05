@@ -35,11 +35,11 @@ else:
 
 from PyQt5.QtCore import (Qt, QTimer, QPropertyAnimation, QEasingCurve,
                           QPoint, QEvent, pyqtSignal)
-from PyQt5.QtGui import QPixmap, QFont, QIcon
+from PyQt5.QtGui import QPixmap, QFont, QIcon, QPainter, QColor, QLinearGradient
 from PyQt5.QtWidgets import (QApplication, QWidget, QLabel, QMenu, QLineEdit,
                              QPushButton, QHBoxLayout, QVBoxLayout, QFrame,
                              QGraphicsOpacityEffect, QProgressBar, QDialog,
-                             QSystemTrayIcon)
+                             QSystemTrayIcon, QFileDialog)
 
 from config import *   # 全部常量（图片路径/人设/台词/商城/天气/记忆参数）
 from data import (data_dir, resource_path, load_json, save_json, load_api_key,
@@ -49,6 +49,7 @@ from api_client import (SignalBus, ask_llm, ask_llm_stream, load_api_config,
                         save_api_config)
 from context_budget import ContextBudget     # 上下文预算 + 滚动摘要（纯 stdlib，不依赖 Qt）
 import listening                             # 听歌状态机（纯 stdlib，不依赖 Qt/winrt）
+import behaviors                             # 待机行为引擎（纯 stdlib，条件+加权随机+冷却）
 import care                                  # 情绪察觉 + 主动关心（纯 stdlib，只读心情/评测）
 import music_folder                          # 本地音乐播放器（QMediaPlayer，主线程）
 import single_instance                       # 单实例守卫（多次双击 exe 也只留一只麟）
@@ -67,6 +68,17 @@ from dialogs import (HistoryDialog, HelpDialog, MemoryDialog, PersonaDialog,
                      SettingsDialog, MoodRecordDialog, MoodHistoryDialog,
                      MoodStatsDialog, CrisisSupportDialog, AssessmentDialog,
                      AssessmentHistoryDialog, MusicPlayerDialog, ChatWindow)
+# ---- 桌宠背景（第 22 轮）：预设 + 别名，菜单 / #背景 指令共用 ----
+BG_PRESETS = {"alley": "🖼 水彩雨巷", "warm": "🌞 暖阳",
+              "sakura": "🌸 樱花", "night": "🌙 夜空"}
+BG_ALIASES = {"雨巷": "alley", "水彩": "alley", "画": "alley",
+              "暖阳": "warm", "阳光": "warm", "温暖": "warm",
+              "樱花": "sakura", "粉": "sakura", "粉色": "sakura",
+              "夜空": "night", "星空": "night", "夜晚": "night",
+              "无": "", "关": "", "关掉": "", "去掉": "", "透明": "", "默认": ""}
+BG_CUSTOM_FILE = "bg_custom.png"     # 用户选图统一转存到数据目录，重启仍可用
+
+
 class _EventOverlay(QFrame):
     """随机事件选项条：pet 窗口内的普通子控件，不是独立窗口。
 
@@ -198,11 +210,16 @@ class PetWindow(QWidget):
         self.event_weight = max(0, min(100, int(self.settings.get("event_weight", 60))))
         self._feed_lock = 0.0
 
-        # ---- 背景框（商城购买后显示，放在最底层） ----
+        # ---- 背景框（角色身后的画框，放在最底层） ----
+        # 以前是「商城购买后显示」的死代码，第 22 轮改成可切换的背景：
+        # spec = "" 无 / "alley" 水彩雨巷（bg.jpg） / "warm" 暖阳 /
+        #        "sakura" 樱花 / "night" 夜空 / "custom" 用户选的图（bg_custom.png）
         self.bg_label = QLabel(self)
         self.bg_label.setGeometry(4, 120, 332, 404)
+        self.bg_label.setStyleSheet("background: transparent;")
         self.bg_label.hide()
         self.bg_label.lower()
+        self._bg_spec = ""
 
         # ---- 气泡 / 桌宠 / 输入框 ----
         self.bubble = BubbleLabel(self)
@@ -245,7 +262,7 @@ class PetWindow(QWidget):
         self.aff_bar_lab = QLabel("❤️")
         self.aff_bar_lab.setStyleSheet("color:#ff8fa3;font-size:12px;background:transparent;")
         self.aff_bar_prog = QProgressBar()
-        self.aff_bar_prog.setRange(0, 200)
+        self.aff_bar_prog.setRange(0, AFF_MAX)
         self.aff_bar_prog.setValue(0)
         self.aff_bar_prog.setFixedWidth(90)
         self.aff_bar_prog.setTextVisible(False)
@@ -331,11 +348,23 @@ class PetWindow(QWidget):
         self.economy = load_json("economy.json", {"coins": 100, "last_checkin": "", "outfits": [],
                                                   "affinity": 0, "mood": 60, "current_outfit": ""})
         self.coins = int(self.economy.get("coins", 100))
-        self.affinity = int(self.economy.get("affinity", 0))
+        # 好感度双向 clamp：到 200（挚友）就锁定，超出/负数都不写回。
+        # 用户反馈的「到顶后清零」其实是存档写坏回落默认值，data.save_json 已加原子写 + .bak。
+        self.affinity = max(0, min(AFF_MAX, int(self.economy.get("affinity", 0))))
+        self._aff_max_notified = False
         self.current_prompt = PERSONA_PROMPT
         self.profile = load_json("profile.json", {})
         self.mood_value = max(0, min(100, int(self.economy.get("mood", 60))))
-        self.mood = "happy" if self.mood_value >= 70 else ("normal" if self.mood_value >= 40 else "sad")
+        # 老存档心情长期 0 会让立绘永远是 sad：启动时温和抬到 30（只抬一次，不会满血）
+        # 抬起来的数值必须立刻落盘：以前只在内存里抬、不写回存档，
+        # 下次启动又读到 mood=0 → 默认立绘仍然是 sad.png。用户反馈
+        # 「让 stand_raise_close 当默认状态」的根因就在这。
+        if self.mood_value < SAD_MOOD_LINE:
+            self.mood_value = 30
+            self.economy["mood"] = self.mood_value
+            save_json("economy.json", self.economy)
+        self.mood = "happy" if self.mood_value >= HAPPY_MOOD_LINE else (
+            "normal" if self.mood_value >= SAD_MOOD_LINE else "sad")
         self.current_outfit = str(self.economy.get("current_outfit", "") or "")
         if self.current_outfit and not os.path.exists(resource_path("{}_close.png".format(self.current_outfit))):
             self.current_outfit = ""   # 换装图缺失时自动回退默认服装
@@ -392,6 +421,10 @@ class PetWindow(QWidget):
         self.manual_awake = False     # #醒 强行叫醒：夜间也不再自动睡回去
         self.game_mode = False
         self._pre_game_pos = None
+        # 前台是不是「铺满整屏的非本程序应用」（不在 GAME_LIST 里的游戏也认）
+        self.fullscreen_app = False
+        self._bg_hidden_for_game = False   # 游戏/全屏时临时收起背景板
+        self._night_wake_greet = False      # 夜里被吵醒只嘟囔一次，不刷屏
         self.net_ok = True
         self.net_ms = 0
         self.weather = ""
@@ -482,6 +515,7 @@ class PetWindow(QWidget):
         self.idle_timer = QTimer(self)
         self.idle_timer.timeout.connect(self._idle_tick)
         self.idle_timer.start(random.randint(15000, 25000))
+        self._behavior_engine = behaviors.BehaviorEngine()
 
         self.clock_timer = QTimer(self)          # 每秒：整点/昼夜/日程/专注显示
         self.clock_timer.setInterval(1000)
@@ -560,6 +594,7 @@ class PetWindow(QWidget):
         # 初始显示
         self._show(self._idle_file())
         self._apply_scale()
+        self._restore_background()      # 背景要在缩放/几何算好之后铺
         self._update_aff_bar()
         self._update_daynight(time.localtime().tm_hour)
         self._update_mode_label()
@@ -617,7 +652,11 @@ class PetWindow(QWidget):
             self.pet.setPixmap(pix)
 
     def _idle_file(self):
-        """待机图优先级：换装 → 雷雨害怕 → 雨雪撑伞 → 心情低落 → 好感表情 → 默认"""
+        """待机图优先级：换装 → 雷雨害怕 → 雨雪撑伞 → 真·心情低落 → 开心 →
+        低好感生疏 → 高好感撒娇 → 默认
+
+        第 22 轮之前 mood_value<40 就切 sad，而心情长期漂到 0，立绘就永远难过；
+        现在只有 <20 才 sad，>=70 主动换 smile.png。"""
         if self.current_outfit:
             f = "{}_close.png".format(self.current_outfit)
             if os.path.exists(resource_path(f)):
@@ -627,9 +666,12 @@ class PetWindow(QWidget):
         if getattr(self, "_rainy_weather", False) and not self.sleep_mode \
                 and not self.game_mode and os.path.exists(resource_path(IMG_UMBRELLA)):
             return IMG_UMBRELLA
-        if self.mood_value < 40 and os.path.exists(resource_path(IMG_SAD)):
+        if self.mood_value < SAD_MOOD_LINE and os.path.exists(resource_path(IMG_SAD)):
             return IMG_SAD
-        if self.affinity < 30 and os.path.exists(resource_path(IMG_LOW)):
+        if self.mood_value >= HAPPY_MOOD_LINE and os.path.exists(resource_path(IMG_HIGH)):
+            return IMG_HIGH
+        if (self.affinity < 30 and self.mood_value < 40
+                and os.path.exists(resource_path(IMG_LOW))):
             return IMG_LOW
         if self.affinity >= 120:
             if os.path.exists(resource_path(IMG_LOVE)):
@@ -693,17 +735,131 @@ class PetWindow(QWidget):
                    "offline": (IMG_OFFLINE if os.path.exists(resource_path(IMG_OFFLINE)) else IMG_NING)}
         self._show(mapping.get(self.pose, self._idle_file()))
 
-    def apply_bg(self, name):
-        path = resource_path("bg_{}.png".format(name))
-        if os.path.exists(path):
-            pix = QPixmap(path)
-            if not pix.isNull():
-                self.bg_label.setPixmap(pix.scaled(int(332 * self.scale), int(404 * self.scale),
-                                                   Qt.KeepAspectRatio, Qt.SmoothTransformation))
-                self.bg_label.show()
-                self.bg_label.lower()
-                return True
-        return False
+    # ---------- 背景（角色身后的画框） ----------
+    def _bg_size(self):
+        s = self.scale
+        return max(1, int(332 * s)), max(1, int(404 * s))
+
+    @staticmethod
+    def _cover_pixmap(pix, w, h):
+        """「铺满 + 居中裁切」：等比放大到盖住整个区域再裁中间，
+        不会把图片拉变形，也不会在画框边缘留下透明缝。"""
+        if pix is None or pix.isNull():
+            return QPixmap()
+        scaled = pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        x = max(0, (scaled.width() - w) // 2)
+        y = max(0, (scaled.height() - h) // 2)
+        return scaled.copy(x, y, w, h)
+
+    def _preset_pixmap(self, kind, w, h):
+        """程序绘制的渐变预设：不占磁盘、不依赖素材文件，改色只要改这里。"""
+        colors = {
+            "warm":   [QColor("#ffe6b8"), QColor("#ffc38a"), QColor("#f7a072")],
+            "sakura": [QColor("#fff1f6"), QColor("#ffd4e3"), QColor("#f7b4cd")],
+            "night":  [QColor("#121a33"), QColor("#26355c"), QColor("#44598f")],
+        }.get(kind)
+        if not colors:
+            return QPixmap()
+        pix = QPixmap(w, h)
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        try:
+            p.setRenderHint(QPainter.Antialiasing, True)
+            grad = QLinearGradient(0, 0, 0, h)
+            grad.setColorAt(0.0, colors[0])
+            grad.setColorAt(0.55, colors[1])
+            grad.setColorAt(1.0, colors[2])
+            p.fillRect(0, 0, w, h, grad)
+            # 斜向柔光，避免纯渐变的塑料感
+            glow = QLinearGradient(0, 0, w, h)
+            glow.setColorAt(0.0, QColor(255, 255, 255, 70))
+            glow.setColorAt(0.5, QColor(255, 255, 255, 0))
+            p.fillRect(0, 0, w, h, glow)
+        finally:
+            p.end()
+        return pix
+
+    def _bg_pixmap(self, spec, w, h):
+        if spec == "alley":
+            path = resource_path("bg.jpg")
+            if os.path.exists(path):
+                return self._cover_pixmap(QPixmap(path), w, h)
+            return QPixmap()
+        if spec in BG_PRESETS:
+            return self._preset_pixmap(spec, w, h)
+        if spec == "custom":
+            path = os.path.join(data_dir(), BG_CUSTOM_FILE)
+            if os.path.exists(path):
+                return self._cover_pixmap(QPixmap(path), w, h)
+        return QPixmap()
+
+    def set_background(self, spec, save=True):
+        """切换背景：spec = 预设键 / "custom"（本地图）/ ""（关闭）。
+        返回是否真的显示了背景（素材缺失或本地图被删会安静回退成无背景）。"""
+        spec = str(spec or "").strip()
+        if spec and spec not in BG_PRESETS and spec != "custom":
+            spec = ""
+        w, h = self._bg_size()
+        pix = self._bg_pixmap(spec, w, h) if spec else QPixmap()
+        if pix.isNull():
+            spec = ""
+            self.bg_label.clear()
+            self.bg_label.hide()
+        else:
+            self.bg_label.setPixmap(pix)
+            self.bg_label.setGeometry(int(4 * self.scale), int(120 * self.scale), w, h)
+            self.bg_label.show()
+            # 只把背景压到最底层；不要 raise_ 角色，否则会把好感条/输入法浮层
+            # 这些后创建的兄弟控件盖到下面去（背景本来就不会自己跑到上面）。
+            self.bg_label.lower()
+        self._bg_spec = spec
+        self.settings["bg_image"] = spec
+        if save:
+            save_json("settings.json", self.settings)
+        return bool(spec)
+
+    def _restore_background(self):
+        """启动时恢复上次选的背景；图片被删就安静回到无背景，不弹窗、不报错。"""
+        spec = str(self.settings.get("bg_image", "") or "")
+        if spec:
+            self.set_background(spec, save=False)
+
+    def _reapply_background(self):
+        """缩放/几何变化后按新尺寸重铺（否则会糊掉或错位）。
+        游戏/全屏期间保持收起状态，别趁缩放又冒出来。"""
+        if getattr(self, "_bg_spec", ""):
+            self.set_background(self._bg_spec, save=False)
+            if self._bg_hidden_for_game:
+                self.bg_label.hide()
+
+    def choose_bg_image(self):
+        """选一张本地图片当背景：统一转存数据目录的 bg_custom.png，重启保持。"""
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选一张背景图（会自动裁剪铺满）", "",
+                "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*)")
+        except Exception as e:
+            print("[choose_bg_image]", e)
+            path = ""
+        if not path:
+            return
+        pix = QPixmap(path)
+        if pix.isNull():
+            self.say("这张图麟打不开呢，换一张 png / jpg 试试？", split=False)
+            return
+        # 控体积：长边超过 1600 先缩小，再转 PNG（原图多大都不会拖慢启动）
+        if max(pix.width(), pix.height()) > 1600:
+            pix = pix.scaled(1600, 1600, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        dest = os.path.join(data_dir(), BG_CUSTOM_FILE)
+        try:
+            if not pix.save(dest, "PNG"):
+                raise IOError("save failed")
+        except Exception as e:
+            print("[background]", e)
+            self.say("这张图没能存下来（可能没有写入权限），换一张试试？", split=False)
+            return
+        self.set_background("custom")
+        self.say("背景换好啦～想换回来就右键 🖼 背景 选「无背景」。", split=False)
 
     def _apply_scale(self):
         """按 settings.json 的 pet_scale 整体缩放窗口与控件：
@@ -799,6 +955,8 @@ class PetWindow(QWidget):
                                    max(4, int(8 * s)), max(1, int(2 * s)))
         self.load_images()
         self._show(self._idle_file())
+        self._reapply_background()      # 尺寸变了要重铺，否则背景会糊/错位
+
     # ---------- 好感度 / 金币 / 心情 ----------
     def _level_index(self, v):
         idx = 0
@@ -814,16 +972,27 @@ class PetWindow(QWidget):
         return AFF_LEVELS[self._level_index(self.affinity)]
 
     def _update_aff_bar(self):
-        self.aff_bar_prog.setValue(self.affinity)
+        self.aff_bar_prog.setValue(max(0, min(AFF_MAX, int(self.affinity))))
 
     def add_affinity(self, n):
+        """好感度只增到上限为止：满了就锁在 AFF_MAX（200 / 挚友），
+        绝不清零、也不会把数字堆过上限。满值只提示一次，之后安静累计。"""
         old_lv = self._aff_level()
-        self.affinity = max(0, self.affinity + n)
+        old_val = self.affinity
+        self.affinity = max(0, min(AFF_MAX, self.affinity + n))
         self.economy["affinity"] = self.affinity
         save_json("economy.json", self.economy)
         self._update_aff_bar()
         new_lv = self._aff_level()
-        if new_lv > old_lv and new_lv in AFF_LINES:
+        # 满值当次会同时跨过「挚友」等级，所以满值提示要单独优先判断，
+        # 不能写成 elif（否则会被升级台词吃掉，永远不提示）。
+        if (n > 0 and old_val < AFF_MAX and self.affinity >= AFF_MAX
+                and not getattr(self, "_aff_max_notified", False)):
+            self._aff_max_notified = True
+            self.say("好感度已经满啦（{}/{}）～麟会一直一直陪着幸歌的！".format(
+                self.affinity, AFF_MAX), split=False)
+            self._show(self._idle_file())
+        elif new_lv > old_lv and new_lv in AFF_LINES:
             self.say(AFF_LINES[new_lv], split=False)
             self._show(self._idle_file())
 
@@ -835,9 +1004,9 @@ class PetWindow(QWidget):
     def update_mood(self, delta, reason=""):
         self.mood_value = max(0, min(100, self.mood_value + delta))
         old = self.mood
-        if self.mood_value >= 70:
+        if self.mood_value >= HAPPY_MOOD_LINE:
             self.mood = "happy"
-        elif self.mood_value >= 40:
+        elif self.mood_value >= SAD_MOOD_LINE:
             self.mood = "normal"
         else:
             self.mood = "sad"
@@ -1713,8 +1882,9 @@ class PetWindow(QWidget):
                              "把「原声曲库.zip」解压到 exe 旁边的 music\\原声\\ 就好啦～"
                              .format(found, total), split=False)
                 else:
-                    self.say("麟的曲库还是空的！把歌拖进 exe 旁边的 music 文件夹，"
-                             "或打开「🎵 音乐播放器」点「📥 导入音乐」～", split=False)
+                    self.say("麟的曲库还是空的！「🎵 音乐播放器」空着也能打开，"
+                             "点里面的「📥 导入音乐」选音频 / zip，或直接把歌拖进面板～",
+                             split=False)
                 return
             self.music_mode = True
             self.music_end = 0        # 0 = 不限时，手动停/进游戏/退出才停（入睡不停）
@@ -1776,11 +1946,12 @@ class PetWindow(QWidget):
             self.say("这台电脑放不了本地歌（缺多媒体组件），麟用八音盒代替啦～", split=False)
             self.start_music_fallback()
             return
-        if not mf.is_playing():
-            before = self.music_mode
+        # 有歌且还没在放 → 顺手起播；曲库空 → **面板照样打开**。
+        # 以前这里遇到空曲库会直接 return，可那句提示偏偏让用户「打开音乐播放器
+        # 点 📥 导入音乐」，等于让人去开一个开不了的窗口。面板里的「📥 导入音乐」
+        # 正是把曲库填满的入口，不能在没歌的时候锁死（第 20 轮）。
+        if mf.library_tracks() and not mf.is_playing():
             self.start_music()
-            if not self.music_mode and not before:
-                return        # 曲库空/被拒：台词已经说明白了，面板就不开了
         dlg = MusicPlayerDialog(self)
         self._music_dlg = dlg
         dlg.setWindowModality(Qt.NonModal)
@@ -2395,7 +2566,12 @@ class PetWindow(QWidget):
             self.say("好！麟重新帮你盯着～专心哦！", split=False)
         elif cmd.startswith("好感"):
             lv = self._aff_level_name()
-            self.say("当前好感度 {}（{}）～{}".format(self.affinity, lv[1], lv[2]), split=False)
+            if self.affinity >= AFF_MAX:
+                self.say("当前好感度 {}/{}（{}）～已经满啦，麟会一直一直陪着幸歌的！"
+                         .format(self.affinity, AFF_MAX, lv[1]), split=False)
+            else:
+                self.say("当前好感度 {}/{}（{}）～{}".format(
+                    self.affinity, AFF_MAX, lv[1], lv[2]), split=False)
         elif cmd.startswith("硬币") or cmd.startswith("金币"):
             self.say("麟的小金库有 {} 枚金币哦！".format(self.coins), split=False)
         elif cmd.startswith("评测"):
@@ -2436,6 +2612,24 @@ class PetWindow(QWidget):
                 else:
                     self.say("麟现在还没有其他衣服，去商城看看吧～"
                              "用法：#换装 套装名（需准备 套装名_close.png 等图片）", split=False)
+        elif cmd.startswith("背景"):
+            name = cmd[2:].strip()
+            if not name:
+                now = self._bg_spec or ""
+                now_label = ("本地图片" if now == "custom"
+                             else BG_PRESETS.get(now, "无背景（透明）"))
+                self.say("现在背景：{}。可选：无背景 / 水彩雨巷 / 暖阳 / 樱花 / 夜空，"
+                         "或右键 🖼 背景 选本地图片。输入 #背景 樱花 就能直接换～"
+                         .format(now_label), split=False)
+            else:
+                key = BG_ALIASES.get(name, name)
+                if key == "custom":
+                    self.choose_bg_image()
+                elif self.set_background(key):
+                    self.say("背景换成「{}」啦～".format(BG_PRESETS.get(key, "本地图片")),
+                             split=False)
+                else:
+                    self.say("现在是透明背景啦（没有背景的麟也很可爱）～", split=False)
         elif cmd.startswith("笔记"):
             self._say_random_note()
         elif cmd.startswith("记忆"):
@@ -2452,7 +2646,7 @@ class PetWindow(QWidget):
               or cmd.startswith("难受")):
             self.say_care()
         elif cmd.startswith("帮助"):
-            self.say("输入 #好感 #金币 #心情 #天气 #换装 #笔记 #喂 #睡 #醒 #尾巴 "
+            self.say("输入 #好感 #金币 #心情 #天气 #换装 #背景 #笔记 #喂 #睡 #醒 #尾巴 "
                      "#挥手 #转身 #记忆 #归档 #音乐 #播放器 #下一首 #上一首 #暂停 #停 #模式 "
                      "#在听 #关心 #情绪 #评测 #寄语 #危机 #彩蛋 "
                      "可以触发各种功能哦～", split=False)
@@ -2499,8 +2693,9 @@ class PetWindow(QWidget):
     # ---------- 自动问候 / 随机小剧场 / 笔记复习 ----------
     def _greet(self):
         hour = time.localtime().tm_hour
-        # 睡觉时段默认在打呼；被 #醒 叫醒的夜里照常问好，只是话里带困意
-        if self._is_night_hour(hour) and not self.manual_awake:
+        # 只有真的在睡时才打呼。以前按钟点判断，导致「23 点还没睡」也只会
+        # 冒一句 Zzz，跟睁眼站在那儿的立绘对不上（用户反馈的默认状态问题）。
+        if self.sleep_mode:
             self.say("呼噜呼噜…Zzz…", split=False)
             return
         if 5 <= hour < 11:
@@ -2522,13 +2717,75 @@ class PetWindow(QWidget):
             return
         if self.dlg_state != "idle" or self.pose != "idle":
             return
-        r = random.random()
-        if r < 0.30:
+        r = self._behavior_engine.tick(self._behavior_ctx())
+        if r:
+            self._run_behavior(r)
+
+    # ---------- 待机行为引擎（behaviors.py：条件+加权随机+冷却，见 behaviors.BEHAVIORS） ----------
+    def _behavior_ctx(self):
+        """收集行为引擎的情境字典（数值/天气/时段/笔记/日记/今日情绪）。"""
+        ok = False
+        try:
+            ok = os.path.exists(os.path.join(data_dir(), "notes.txt"))
+        except Exception:
+            ok = False
+        mem_ok = False
+        try:
+            mem_ok = bool(load_memory().get("daily"))
+        except Exception:
+            mem_ok = False
+        mood_today = False
+        try:
+            mood_today = bool(recent_records(load_moods().get("records", []), 1))
+        except Exception:
+            mood_today = False
+        return {"hour": time.localtime().tm_hour,
+                "thunder": self.thunder_mode,
+                "rainy": self._rainy_weather,
+                "mood_value": self.mood_value,
+                "affinity": self.affinity,
+                "notes_ok": ok,
+                "memory_ok": mem_ok,
+                "mood_today": mood_today}
+
+    def _run_behavior(self, r):
+        """执行行为：特判行为走专门函数，通用行为播帧序列后说话。"""
+        name = r.get("name")
+        if name == "wag":
             self.start_wag()
-        elif r < 0.40:
-            self.say(random.choice(IDLE_LINES), split=False)
-        elif r < 0.48:
+            return
+        if name == "random_note":
             self._say_random_note()
+            return
+        if name == "memory_flash":
+            self._say_memory_flash()
+            return
+        if name == "coin_report":
+            self._say_coin_report()
+            return
+        line = r.get("line") or ""
+        frames = [f for f in (r.get("frames") or ()) if os.path.exists(resource_path(f))]
+        if frames:
+            self._play_frames_say(frames, line)
+        elif line:
+            self.say(line, split=False)
+
+    def _play_frames_say(self, frames, line):
+        """播帧序列（pose=behavior 防重入/防眨眼/防抽签），播完回 idle 再说话。"""
+        self.pose = "behavior"
+        step = behaviors.FRAME_MS
+        for i, fn in enumerate(frames):
+            QTimer.singleShot(i * step, lambda f=fn: self._show(f) if self.pose == "behavior" else None)
+        QTimer.singleShot(len(frames) * step, lambda: self._finish_behavior(line))
+
+    def _finish_behavior(self, line):
+        """帧序列播完：回 idle 图；台词仅在用户未打断（dlg_state 仍 idle）时说。"""
+        if self.pose != "behavior":
+            return
+        self.pose = "idle"
+        self._show(self._idle_file())
+        if line and self.dlg_state == "idle":
+            self.say(line, split=False)
 
     def _say_random_note(self):
         try:
@@ -2536,6 +2793,37 @@ class PetWindow(QWidget):
                 lines = [l.strip() for l in f if l.strip() and not l.startswith("#")]
             if lines:
                 self.say("麟想起来啦！你的笔记里写着：{}".format(random.choice(lines)), split=False)
+        except Exception:
+            pass
+
+    def _say_memory_flash(self):
+        """日记闪回：随机挑一条过去的日记轻声提起（无历史/异常时静默）。"""
+        try:
+            mem = load_memory()
+            daily = mem.get("daily") or {}
+            today = time.strftime("%Y-%m-%d")
+            days = [d for d in daily.keys() if d != today]
+            if not days:
+                return
+            day = random.choice(days)
+            text = str(daily[day] or "").strip().replace("\n", " ")[:60]
+            if not text:
+                return
+            tpl = random.choice(behaviors.MEMORY_LINES)
+            self.say(tpl.format(date=day, text=text), split=False)
+        except Exception:
+            pass
+
+    def _say_coin_report(self):
+        """存钱罐播报：读当前金币数轻声汇报（异常时静默）。"""
+        try:
+            n = int(getattr(self, "coins", 0))
+            tpl = random.choice((
+                "麟的存钱罐里现在有 {n} 枚金币啦～离下一个愿望又近了一点！",
+                "（摇摇存钱罐）哗啦哗啦～现在有 {n} 枚金币哦，幸歌听到了吗？",
+                "嘿嘿，麟悄悄汇报：金币已经攒到 {n} 枚啦！",
+            ))
+            self.say(tpl.format(n=n), split=False)
         except Exception:
             pass
 
@@ -2577,6 +2865,13 @@ class PetWindow(QWidget):
                   and self.pose == "idle" and os.path.exists(resource_path(IMG_MUSIC))):
                 self.pose = "music"
                 self._show(IMG_MUSIC)
+        # 心情缓慢回升：负向事件（被忽略 / CPU 过热 / 内存不足 / 评测低分）比正向多，
+        # 以前 mood_value 会长期钉在 0，立绘永远是 sad。这里每小时最多 +4，
+        # 让麟能自己慢慢走出来；开心事件仍然可以一下子把心情拉高。
+        if not self.sleep_mode and self.mood_value < 40:
+            if time.time() - getattr(self, "_last_mood_recover", 0) >= 3600:
+                self._last_mood_recover = time.time()
+                self.update_mood(4, "hourly_recover")
 
     def _chime(self, hour):
         if self.sleep_mode:
@@ -2616,9 +2911,25 @@ class PetWindow(QWidget):
         night = self._is_night_hour(hour)
         if not night:
             self.manual_awake = False      # 到了白天，强行叫醒的标记自然失效
-        # #醒 之后夜间不再立刻睡回去，否则「醒来一秒又睡」且 #音乐 会被拒绝
-        natural = night and not self.manual_awake
+        # 2026-12 用户反馈：夜里不该一到点就趴下（默认状态要一直是睁眼的
+        # stand_raise_close），而且他打游戏时不能睡着。改成「看人」：
+        #   1) 全屏游戏 / 全屏应用期间永不打盹；
+        #   2) 只有主人离开键鼠 >= SLEEP_IDLE_MINUTES 分钟才自己打盹；
+        #   3) 主人一回来（键鼠有动作）就自己醒回来，不用敲 #醒。
+        # #睡 / #醒 手动指令、白天/黑夜作息都照旧生效。
+        idle = self._recent_input_seconds()
+        away = idle >= SLEEP_IDLE_SECONDS
+        natural = (night and not self.manual_awake
+                   and not self.game_mode
+                   and not self.fullscreen_app
+                   and away)
         sleeping = natural or self.forced_sleep
+        if not sleeping and getattr(self, "_sleep_pending", False):
+            # 打哈欠打到一半主人回来了：取消入睡，别让它 0.95 秒后再趴下
+            self._sleep_pending = False
+            if not self.sleep_mode:
+                self.pose = "idle"
+                self._show(self._idle_file())
         if sleeping and not self.sleep_mode:
             self._enter_sleep(False)
         elif not sleeping and self.sleep_mode:
@@ -2626,12 +2937,20 @@ class PetWindow(QWidget):
             self.forced_sleep = False
             self.pose = "idle"
             self._show(self._idle_file())
-            today = time.strftime("%Y-%m-%d")
-            if self.last_wake_date != today:
-                self.last_wake_date = today
-                self.add_affinity(2)
-                self.add_coins(10)
-                self.say("早安，幸歌！麟睡得可香啦～（好感+2，金币+10）", split=False)
+            if night:
+                # 夜里被主人回来吵醒：轻轻嘟囔一句（每次醒来只一次），
+                # 不刷「早安」也不发奖励；游戏/全屏里干脆不说话，别打扰
+                if not self._night_wake_greet and not self.game_mode and not self.fullscreen_app:
+                    self._night_wake_greet = True
+                    self.say("唔…麟刚刚打了个盹，幸歌回来啦～", split=False)
+            else:
+                self._night_wake_greet = False
+                today = time.strftime("%Y-%m-%d")
+                if self.last_wake_date != today:
+                    self.last_wake_date = today
+                    self.add_affinity(2)
+                    self.add_coins(10)
+                    self.say("早安，幸歌！麟睡得可香啦～（好感+2，金币+10）", split=False)
 
     def _force_sleep(self):
         self.manual_awake = False
@@ -3035,7 +3354,113 @@ class PetWindow(QWidget):
     GAME_LIST = ["League of Legends.exe", "GenshinImpact.exe", "YuanShen.exe",
                  "DOTA2.exe", "CrossFire.exe", "QQGame.exe", "valorant.exe"]
 
+    def _foreground_fullscreen_app(self):
+        """前台是不是「非本程序、铺满整块显示器」的应用（游戏或全屏程序）。
+
+        返回小写进程名，否则返回 ""。加它的原因：很多游戏根本不在 GAME_LIST
+        里（用户玩的《埃兰迪亚：AI 纪元》就是），旧逻辑完全不认，于是它照样
+        在夜里睡着、还顶着一块背景板挡在游戏画面上。
+        比较用的是 Win32 的 rcMonitor（物理像素），不是 Qt 逻辑坐标——
+        否则 200% 缩放下一个 700px 的小窗口也会被误判成全屏。
+        """
+        if os.name != "nt":
+            return ""
+        try:
+            from ctypes import wintypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return ""
+            if hwnd == int(self.winId()):
+                return ""                      # 自己的窗口不算
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value or pid.value == os.getpid():
+                return ""
+            MONITOR_DEFAULTTONEAREST = 2
+            hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            if not hmon:
+                return ""
+
+            class _MONITORINFO(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD),
+                            ("rcMonitor", wintypes.RECT),
+                            ("rcWork", wintypes.RECT),
+                            ("dwFlags", wintypes.DWORD)]
+
+            mi = _MONITORINFO()
+            mi.cbSize = ctypes.sizeof(_MONITORINFO)
+            if not user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                return ""
+            mon_w = mi.rcMonitor.right - mi.rcMonitor.left
+            mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top
+            rect = wintypes.RECT()
+            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                return ""
+            w = rect.right - rect.left
+            h = rect.bottom - rect.top
+            if w < mon_w - 2 or h < mon_h - 2:
+                return ""                      # 没铺满显示器
+            # 带标题栏的最大化窗口（浏览器/记事本/资源管理器）不算全屏：
+            # 真全屏游戏基本都是无边框，这样「F11 看视频」也不会被误停音乐。
+            GWL_STYLE = -16
+            WS_CAPTION = 0x00C00000
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            if style & WS_CAPTION:
+                return ""
+            name = ""
+            try:
+                if psutil is not None:
+                    name = (psutil.Process(pid.value).name() or "").lower()
+            except Exception:
+                name = ""
+            if name in ("explorer.exe", "lockapp.exe", "searchhost.exe",
+                        "startmenuexperiencehost.exe", "shellexperiencehost.exe",
+                        "textinputhost.exe"):
+                return ""
+            return name
+        except Exception:
+            return ""
+
+    def _hide_bg_for_game(self):
+        """游戏/全屏时临时收起背景板：那块 332×404 的色块挡在全屏画面上
+        非常显眼（用户游戏截图里那块深蓝方块）。只 hide、不改 settings，
+        退出游戏或全屏结束后原样恢复。"""
+        if self._bg_hidden_for_game:
+            return
+        try:
+            # 用 isHidden() 而不是 isVisible()：父窗口还没 show 时子控件的
+            # isVisible() 也是 False，会把「本来要收起来」误判成「已经收起」。
+            if not self.bg_label.isHidden():
+                self.bg_label.hide()
+                self._bg_hidden_for_game = True
+        except Exception:
+            pass
+
+    def _show_bg_after_game(self):
+        if not self._bg_hidden_for_game:
+            return
+        self._bg_hidden_for_game = False
+        if getattr(self, "_bg_spec", ""):
+            self.set_background(self._bg_spec, save=False)
+
+    def _update_fullscreen_mode(self, on):
+        """全屏应用状态变化：只做「收/放背景板」这一件事，不动音乐和位置。"""
+        if on == self.fullscreen_app:
+            return
+        self.fullscreen_app = bool(on)
+        if on:
+            self._hide_bg_for_game()
+        elif not self.game_mode:
+            self._show_bg_after_game()
+
     def _game_check(self):
+        # 全屏应用侦测放在最前面（覆盖不在 GAME_LIST 里的游戏）：
+        # 全屏期间不打盹 + 收起背景板；psutil 缺失也不影响这一条。
+        try:
+            self._update_fullscreen_mode(bool(self._foreground_fullscreen_app()))
+        except Exception:
+            pass
         if psutil is None:
             return
         running = False
@@ -3060,6 +3485,7 @@ class PetWindow(QWidget):
             self.bubble.hide()
             screen = QApplication.primaryScreen().availableGeometry()
             self.move(screen.right() - self.width() - 10, screen.bottom() - self.height() - 10)
+            self._hide_bg_for_game()          # 别让画框挡在游戏画面上
             self.say("（麟轻轻缩到角落里，不敢打扰你打游戏…）", split=False)
         elif not running and self.game_mode:
             self.game_mode = False
@@ -3072,6 +3498,8 @@ class PetWindow(QWidget):
             if self._pre_game_pos is not None:
                 self.move(self._pre_game_pos)
                 self._pre_game_pos = None
+            if not self.fullscreen_app:
+                self._show_bg_after_game()
             self.say("游戏打完啦？麟回来啦！", split=False)
 
     # ---------- 21 网络延迟感知 ----------
@@ -3474,6 +3902,23 @@ class PetWindow(QWidget):
         m_play.addAction("👋 挥手打招呼").triggered.connect(self.start_wave)
         m_play.addAction("✊ 猜拳").triggered.connect(self.open_rps)
         m_play.addAction("🎲 掷骰子").triggered.connect(self.open_dice)
+
+        # 背景
+        m_bg = menu.addMenu("🖼 背景")
+        _a_none = m_bg.addAction("🚫 无背景")
+        _a_none.setCheckable(True)
+        _a_none.setChecked(not self._bg_spec)
+        _a_none.triggered.connect(lambda: self.set_background(""))
+        for _key, _label in BG_PRESETS.items():
+            _act = m_bg.addAction(_label)
+            _act.setCheckable(True)
+            _act.setChecked(self._bg_spec == _key)
+            _act.triggered.connect(lambda _, k=_key: self.set_background(k))
+        m_bg.addSeparator()
+        _a_cus = m_bg.addAction("📷 选本地图片…")
+        _a_cus.setCheckable(True)
+        _a_cus.setChecked(self._bg_spec == "custom")
+        _a_cus.triggered.connect(self.choose_bg_image)
 
         # 工具
         m_tools = menu.addMenu("🧰 工具")
@@ -3941,8 +4386,15 @@ class PetWindow(QWidget):
 
     def closeEvent(self, event):
         self._stop_music_audio()      # 退出时一定要把八音盒停掉
+        self.affinity = max(0, min(AFF_MAX, int(self.affinity)))
         self.economy["affinity"] = self.affinity
         self.economy["coins"] = self.coins
+        # 心情也要落盘：以前只在内存里更新，退出后改动丢失（下次启动又回到
+        # 老存档的 mood，立绘看起来忽好忽坏）。
+        try:
+            self.economy["mood"] = int(self.mood_value)
+        except Exception:
+            pass
         save_json("economy.json", self.economy)
         event.accept()
 

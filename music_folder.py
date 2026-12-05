@@ -35,6 +35,7 @@ import sys
 import json
 import shutil
 import zipfile
+import tempfile
 import random as _random
 
 try:
@@ -115,9 +116,11 @@ if _QTMM:
 __all__ = ["is_available", "scan_tracks", "builtin_dir", "builtin_dirs", "external_dir",
            "missing_builtin", "BUILTIN_SUBDIR", "BUILTIN_MANIFEST",
            "MusicFolderPlayer", "MODES", "AUDIO_EXTS", "ZIP_EXTS",
-           "extract_zip_audio", "fmt_ms"]
+           "extract_zip_audio", "archive_format", "fmt_ms"]
 
-ZIP_EXTS = (".zip",)
+ZIP_EXTS = (".zip",)          # 麟能读的压缩包
+# 常见压缩包扩展名——只用于识别「这是压缩包但麟读不懂」，不参与解压
+UNSUPPORTED_ARC_EXTS = (".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".cab", ".iso")
 
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".wma")
 
@@ -220,20 +223,70 @@ def builtin_dir():
     return dirs[0] if dirs else None
 
 
+def _name_score(s):
+    """给 zip 条目名的解码结果打分：像人话的加分，cp437 乱码重扣。
+
+    Windows 压缩工具打的 GBK 老包，zipfile 会按 cp437 解成 "═φ╖τ" 这种
+    框线+希腊字母的乱码；按分值挑解码能同时救回 GBK / UTF-8 / 纯 ASCII 名。
+    """
+    score = 0
+    for ch in s:
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF:
+            score += 3                       # 汉字
+        elif ch in "（）【】、，。！～·":
+            score += 2                       # 中文标点
+        elif o < 128 and (ch.isalnum() or ch in " _-().[]!&'+"):
+            score += 1                       # 普通 ASCII 文件名字符
+        elif 0x2500 <= o <= 0x257F:
+            score -= 8                       # ═ ║ ╒ ╓ ╔ ╗ ╚ ╝ ╧ ╤ ╥（cp437 乱码典型）
+        elif 0x0370 <= o <= 0x03FF:
+            score -= 5                       # α β Γ φ（cp437 乱码典型）
+        elif o < 32 or o == 0xFFFD:
+            score -= 12
+        else:
+            score -= 2
+    return score
+
+
+def _decode_zip_bytes(raw):
+    """从 zip 条目名的原始字节里挑一个最像人话的解码。"""
+    best, best_score = None, None
+    for enc in ("gbk", "utf-8", "big5", "cp437"):
+        try:
+            s = raw.decode(enc)
+        except Exception:
+            continue
+        sc = _name_score(s)
+        if best_score is None or sc > best_score:
+            best, best_score = s, sc
+    if best is None:
+        return raw.decode("cp437", "replace")
+    return best
+
+
 def _zip_entry_name(info):
     """还原 zip 条目里的真实文件名。
 
     Windows 资源管理器/WinRAR 打的包如果名字含中文，有的不写 UTF-8 标记，
     zipfile 会按 cp437 硬解成乱码（"ÖÐÎÄ.mp3"）。这里先按 cp437 编回原字节，
-    再依次试 gbk / utf-8 / big5 —— 中文 Windows 上基本都是 gbk，能还原。
+    再用 _decode_zip_bytes 从 gbk / utf-8 / big5 / cp437 里挑最像人话的。
+    少数工具会错置 UTF-8 标记却仍塞进 cp437 字符，这时名字同样是乱码，
+    也走一遍还原（以前 flag 一置位就直接放行，歌名会变成一堆框线符号）。
     """
     name = info.filename or ""
-    if not (info.flag_bits & 0x800):          # 0x800 = 条目名是 UTF-8
-        for enc in ("gbk", "utf-8", "big5"):
-            try:
-                return name.encode("cp437").decode(enc).replace("\\", "/")
-            except Exception:
-                continue
+    try:
+        raw = name.encode("cp437")
+    except Exception:                       # 规范 UTF-8 中文名不在 cp437 里
+        raw = None
+    if not (info.flag_bits & 0x800):        # 0x800 = 条目名是 UTF-8
+        if raw is not None:
+            return _decode_zip_bytes(raw).replace("\\", "/")
+        return name.replace("\\", "/")
+    if raw is not None and _name_score(name) < 0:
+        fixed = _decode_zip_bytes(raw)
+        if _name_score(fixed) > _name_score(name):
+            return fixed.replace("\\", "/")
     return name.replace("\\", "/")
 
 
@@ -254,78 +307,241 @@ def _clean_audio_name(raw):
     return base
 
 
-def extract_zip_audio(zip_path, dest_dir, max_files=4000, max_bytes=4 * 1024 ** 3):
+# 常见压缩包的文件头：用于「打不开时说清为什么」，也用于识别 rar/7z 改名成 .zip
+_ARC_SIGNATURES = (
+    (b"PK\x03\x04", "zip"), (b"PK\x05\x06", "zip"), (b"PK\x07\x08", "zip"),
+    (b"Rar!\x1a\x07", "rar"),
+    (b"7z\xbc\xaf\x27\x1c", "7z"),
+    (b"\x1f\x8b", "gzip"),
+    (b"BZh", "bz2"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"MSCF", "cab"),
+)
+
+
+def archive_format(path):
+    """读文件头判断压缩包格式；认不出返回 ''，读不了返回 'unknown'。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+    except Exception:
+        return "unknown"
+    for sig, kind in _ARC_SIGNATURES:
+        if head.startswith(sig):
+            return kind
+    if len(head) > 262 and head[257:262] == b"ustar":
+        return "tar"
+    return ""
+
+
+def _existing_audio(dest_dir):
+    """整个曲库里已有的音频 -> {文件名小写: 大小}。
+
+    除了导入目录本身，还要看内置曲库目录（music\\原声 等）：否则 zip 里与内置
+    曲同名的歌会被解到导入目录，scan_tracks() 按文件名去重又把那份吞掉——
+    用户看到「导入成功 N 首」却一首都没多，还白占一份磁盘（第 19 轮修）。
+    """
+    out = {}
+    dirs = [dest_dir]
+    try:
+        for d in builtin_dirs():
+            if os.path.abspath(d) != os.path.abspath(dest_dir):
+                dirs.append(d)
+    except Exception:
+        pass
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for n in names:
+            if not n.lower().endswith(AUDIO_EXTS):
+                continue
+            try:
+                out[n.casefold()] = os.path.getsize(os.path.join(d, n))
+            except Exception:
+                out[n.casefold()] = -1
+    return out
+
+
+def extract_zip_audio(zip_path, dest_dir, max_files=4000, max_bytes=4 * 1024 ** 3,
+                      report=None, _depth=0, _total=None):
     """把压缩包里的音频解到 dest_dir，返回 (成功数, 跳过数)。
 
     * 子目录随便嵌套：解压后一律拍平放进 dest_dir，文件名保留；
-    * Windows 压缩工具打的 GBK 中文名会还原成正常中文（见 _zip_entry_name）；
-    * 垃圾自动跳过：__MACOSX/ 资源叉、隐藏文件、非音频、目录项；
-    * 不覆盖也不重复：同名同大小视为「已经导入过」直接跳过，
-      同名不同大小（真·另一首）自动改名 "曲名 (2).mp3"；
-    * max_files / max_bytes 只是防压缩炸弹（正常歌单远到不了）。
+    * GBK / UTF-8 / 错置 UTF-8 标记的中文名都能还原（见 _zip_entry_name）；
+    * zip 里还套着 zip（网盘分卷 / 分专辑）会递归拆最多 2 层；
+    * 垃圾自动跳过：__MACOSX/ 资源叉、隐藏文件、非音频、目录项、加密条目；
+    * 不覆盖也不重复：曲库里（含 music\\原声 内置目录）已有同名同大小的直接
+      跳过，不制造看不见的影子文件；同名不同大小改名 "曲名 (2).mp3"；
+    * report 传 dict 时写入诊断：kind / entries / audio / got / duplicates /
+      nested / write_errors / encrypted / unsupported_names / new_titles，
+      面板据此说人话，而不是所有失败都归成「没找到音乐」。
     任何异常都不往外抛，坏包返回 (0, 0)。
     """
+    rep = report if isinstance(report, dict) else {}
+    for k, v in (("kind", "ok"), ("format", ""), ("entries", 0), ("audio", 0),
+                 ("got", 0), ("duplicates", 0), ("nested", 0), ("nested_got", 0),
+                 ("write_errors", 0), ("encrypted", 0), ("unsupported_names", []),
+                 ("new_titles", []), ("all_titles", [])):
+        rep.setdefault(k, v)
+    total = _total if isinstance(_total, dict) else {"bytes": 0}
+
     got = skipped = 0
-    existing = {}
     try:
         os.makedirs(dest_dir, exist_ok=True)
-        for n in os.listdir(dest_dir):
-            try:
-                existing[n.casefold()] = os.path.getsize(os.path.join(dest_dir, n))
-            except Exception:
-                existing[n.casefold()] = -1
-    except Exception:
-        pass
-    total = 0
-    try:
-        with zipfile.ZipFile(zip_path) as zf:
-            for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                raw = _zip_entry_name(info)
-                if not raw or "__MACOSX/" in raw:
-                    continue
-                base = os.path.basename(raw)
-                if not base or base.startswith("."):
-                    continue
-                name = _clean_audio_name(raw)
-                if not name:
-                    skipped += 1
-                    continue
-                size = int(info.file_size or 0)
-                if size <= 0:
-                    skipped += 1
-                    continue
-                key = name.casefold()
-                if existing.get(key) == size:     # 同一首已经导过：静默跳过
-                    skipped += 1
-                    continue
-                if got >= max_files or total + size > max_bytes:
-                    skipped += 1
-                    continue
-                stem, ext = os.path.splitext(name)
-                cand, i = name, 2
-                while cand.casefold() in existing:
-                    cand = "{} ({}){}".format(stem, i, ext)
-                    i += 1
-                dst = os.path.join(dest_dir, cand)
-                try:
-                    with zf.open(info) as src, open(dst, "wb") as out:
-                        shutil.copyfileobj(src, out, 1024 * 1024)
-                except Exception as e:
-                    print("[music_folder] 解压失败:", raw, e)
-                    skipped += 1
-                    try:
-                        os.remove(dst)
-                    except Exception:
-                        pass
-                    continue
-                existing[cand.casefold()] = size
-                got += 1
-                total += size
     except Exception as e:
+        rep["write_errors"] += 1
+        rep["kind"] = "write_error"
+        print("[music_folder] 建外部曲库目录失败:", e)
+        return (0, 0)
+    # 真写一次探针文件，提前发现「exe 放在只读目录 / Program Files」这类问题
+    try:
+        probe = os.path.join(dest_dir, ".lin_write_probe")
+        with open(probe, "wb") as fh:
+            fh.write(b"ok")
+        os.remove(probe)
+    except Exception as e:
+        rep["write_errors"] += 1
+        rep["kind"] = "write_error"
+        print("[music_folder] 曲库目录不可写:", e)
+        return (0, 0)
+
+    existing = _existing_audio(dest_dir)
+    try:
+        zf = zipfile.ZipFile(zip_path)
+    except Exception as e:
+        fmt = archive_format(zip_path)
+        low = str(e).lower()
+        if fmt and fmt != "zip":
+            rep["kind"] = "unsupported"
+        elif "encrypt" in low or "password" in low:
+            rep["kind"] = "encrypted"
+        else:
+            rep["kind"] = "bad_zip"
+        rep["format"] = fmt or "zip"
         print("[music_folder] 打开压缩包失败:", zip_path, e)
-        return (got, skipped)
+        return (0, 0)
+
+    with zf:
+        try:
+            infos = zf.infolist()
+        except Exception as e:
+            rep["kind"] = "bad_zip"
+            print("[music_folder] 读取压缩包目录失败:", zip_path, e)
+            return (0, 0)
+        rep["entries"] += len(infos)
+        rep["format"] = "zip"
+        for info in infos:
+            if info.is_dir():
+                continue
+            raw = _zip_entry_name(info)
+            if not raw or "__MACOSX/" in raw:
+                continue
+            base = os.path.basename(raw)
+            if not base or base.startswith("."):
+                continue
+            low_raw = raw.lower()
+
+            # zip 里还套 zip（网盘分卷 / 分专辑）：解到临时目录再递归
+            if low_raw.endswith(".zip") and _depth < 2:
+                rep["nested"] += 1
+                tmpdir = None
+                try:
+                    tmpdir = tempfile.mkdtemp(prefix="lin_innerzip_")
+                    inner = os.path.join(tmpdir, "inner.zip")
+                    with zf.open(info) as src, open(inner, "wb") as out:
+                        shutil.copyfileobj(src, out, 1024 * 1024)
+                    sub = {}
+                    g2, s2 = extract_zip_audio(
+                        inner, dest_dir, max_files=max_files, max_bytes=max_bytes,
+                        report=sub, _depth=_depth + 1, _total=total)
+                    got += g2
+                    skipped += s2
+                    rep["nested_got"] += g2
+                    for k in ("got", "duplicates", "write_errors", "encrypted",
+                              "audio", "entries"):
+                        rep[k] += int(sub.get(k) or 0)
+                    rep["unsupported_names"].extend(sub.get("unsupported_names") or [])
+                    rep["new_titles"].extend(sub.get("new_titles") or [])
+                    rep["all_titles"].extend(sub.get("all_titles") or [])
+                    existing = _existing_audio(dest_dir)   # 内层可能新增了同名项
+                except Exception as e:
+                    print("[music_folder] 嵌套压缩包解压失败:", raw, e)
+                    skipped += 1
+                finally:
+                    if tmpdir:
+                        shutil.rmtree(tmpdir, ignore_errors=True)
+                continue
+
+            if any(low_raw.endswith(e) for e in UNSUPPORTED_ARC_EXTS):
+                rep["unsupported_names"].append(base)
+                skipped += 1
+                continue
+
+            name = _clean_audio_name(raw)
+            if not name:
+                skipped += 1
+                continue
+            rep["audio"] += 1
+            rep["all_titles"].append(os.path.splitext(name)[0])
+            size = int(info.file_size or 0)
+            if size <= 0:
+                skipped += 1
+                continue
+            if info.flag_bits & 0x1:        # 加密条目：解不开，别当成「没音乐」
+                rep["encrypted"] += 1
+                skipped += 1
+                continue
+            key = name.casefold()
+            if existing.get(key) == size:   # 同一首真的已经在曲库里了
+                rep["duplicates"] += 1
+                skipped += 1
+                continue
+            if len(rep["new_titles"]) >= max_files or total["bytes"] + size > max_bytes:
+                skipped += 1
+                continue
+            stem, ext = os.path.splitext(name)
+            cand, i = name, 2
+            while cand.casefold() in existing:
+                cand = "{} ({}){}".format(stem, i, ext)
+                i += 1
+            dst = os.path.join(dest_dir, cand)
+            try:
+                with zf.open(info) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out, 1024 * 1024)
+            except Exception as e:
+                low = str(e).lower()
+                if "password" in low or "encrypt" in low:
+                    rep["encrypted"] += 1
+                else:
+                    rep["write_errors"] += 1
+                print("[music_folder] 解压失败:", raw, e)
+                skipped += 1
+                try:
+                    os.remove(dst)
+                except Exception:
+                    pass
+                continue
+            existing[cand.casefold()] = size
+            rep["new_titles"].append(cand)
+            rep["got"] += 1
+            got += 1
+            total["bytes"] += size
+
+    if not got:
+        if rep["write_errors"]:
+            rep["kind"] = "write_error"
+        elif rep["encrypted"]:
+            rep["kind"] = "encrypted"
+        elif rep["unsupported_names"] and not rep["audio"]:
+            rep["kind"] = "unsupported"
+        elif rep["duplicates"] and rep["audio"]:
+            rep["kind"] = "duplicates_only"
+        elif not rep["audio"]:
+            rep["kind"] = "no_audio"
+    else:
+        rep["kind"] = "ok"
     return (got, skipped)
 
 
@@ -341,6 +557,52 @@ def _walk_audio(root, max_depth=6):
             if f.lower().endswith(AUDIO_EXTS):
                 out.append(os.path.join(cur, f))
     return out
+
+
+def _restore_trashed_titles(titles):
+    """用户重新导入的歌：从回收站 / 永久屏蔽名单里撤掉。
+
+    返回 (找回总数, 撤销的屏蔽数, 实际找回的曲名列表)。
+
+    用户既然特意把这些歌重新导进来，就是想让它们回到曲库——这个动作比之前
+    那次「彻底删除」更晚、也更明确。否则 trash.is_hidden 会按曲名一直屏蔽，
+    界面上就是「说库里已经有了、曲库却一首都没有」。
+
+    第 19 轮只恢复 items（软删除）、blocked 不动；第 21 轮起两者都撤：内置
+    原声被「🗑 彻底删除」时文件其实没删（见 trash.py），重新导入同名包会被
+    判成「同名同大小、库里已经有了」不收，而曲库又因屏蔽是空的——正是用户
+    实测到的死循环。真正已在可见曲库里的歌没有隐藏记录，仍是 duplicates_only。
+    """
+    if not titles:
+        return (0, 0, [])
+    try:
+        from trash import get_store
+        restored, unblocked, names = get_store().unhide(titles)
+        return (restored + unblocked, unblocked, list(names or []))
+    except Exception as e:
+        print("[music_folder] 从回收站恢复导入曲目失败:", e)
+        return (0, 0, [])
+
+
+def _import_reason(n, stat, detail):
+    """把一次导入归成一种「人话原因」，面板据此选台词（优先级从严重到轻）。"""
+    if n:
+        return "ok"
+    if detail.get("restored"):
+        return "restored"
+    if detail.get("write_errors"):
+        return "write_error"
+    if detail.get("encrypted"):
+        return "encrypted"
+    if detail.get("unsupported") or stat.get("unsupported_archives"):
+        return "unsupported"
+    if detail.get("bad") or "bad_zip" in detail.get("kinds", []):
+        return "bad_zip"
+    if detail.get("duplicates"):
+        return "duplicates_only"
+    if detail.get("kinds") or stat.get("zips"):
+        return "no_audio"
+    return "no_input"
 
 
 def external_dir():
@@ -463,6 +725,13 @@ class MusicFolderPlayer(QObject):
                                                # setMedia 内部泵消息可能再次触发本类信号
         # 最近一次导入的结果摘要（面板拿它给用户说话；不参与播放逻辑）
         self.last_import = {"files": 0, "zips": 0, "skipped": 0, "folders": 0}
+        # 细诊断：面板据此给准确台词，不再把所有失败都说成「没找到音乐」
+        self.last_import_detail = {
+            "reason": "no_input", "new_titles": [], "duplicates": 0,
+            "bad": 0, "encrypted": 0, "unsupported": 0, "nested": 0,
+            "nested_got": 0, "write_errors": 0, "audio_in_archive": 0,
+            "unsupported_names": [], "kinds": [],
+        }
 
         self._player = QMediaPlayer(self, QMediaPlayer.LowLatency)
         self._player.stateChanged.connect(self._on_state)
@@ -776,53 +1045,64 @@ class MusicFolderPlayer(QObject):
         """导入音频 / 压缩包 / 文件夹到外部曲库，返回新收进来的曲目数。
 
         * 音频文件：复制进 exe 旁的 music 文件夹（同名同大小视为已导入过）；
-        * .zip：自动解压里面的音频（拍平目录、GBK 中文名还原、垃圾文件跳过）；
+        * .zip：自动解压里面的音频（拍平目录、中文名还原、嵌套 zip 递归、
+          与内置曲同名不制造看不见的影子文件）；
+        * .rar/.7z 等：麟拆不开，明确记账让面板说人话；
         * 文件夹：递归找出里面的音频再复制（拖文件夹进来才会走到）。
-        结果摘要写进 self.last_import，面板用它决定说哪句话。
+        结果摘要写进 self.last_import（旧契约），细诊断写进
+        self.last_import_detail（面板据此给准确台词）。
         """
         ext_dir = external_dir()
         n = 0
-        stat = {"files": 0, "zips": 0, "skipped": 0, "folders": 0}
+        stat = {"files": 0, "zips": 0, "skipped": 0, "folders": 0, "unsupported_archives": 0}
+        detail = {"reason": "no_input", "new_titles": [], "all_titles": [],
+                  "duplicates": 0, "restored": 0, "unblocked": 0,
+                  "recovered_titles": [],
+                  "bad": 0, "encrypted": 0, "unsupported": 0, "nested": 0,
+                  "nested_got": 0, "write_errors": 0, "audio_in_archive": 0,
+                  "unsupported_names": [], "kinds": []}
         keep = (self.current_track() or {}).get("title", "")
         try:
             os.makedirs(ext_dir, exist_ok=True)
         except Exception as e:
             print("[music_folder] 建外部曲库目录失败:", e)
-        existing = {}
-        try:
-            for name in os.listdir(ext_dir):
-                try:
-                    existing[name.casefold()] = os.path.getsize(os.path.join(ext_dir, name))
-                except Exception:
-                    existing[name.casefold()] = -1
-        except Exception:
-            pass
+            detail["write_errors"] += 1
+        # 和压缩包导入共用同一套「曲库里已有什么」判定：连 music\原声 里的
+        # 内置曲也算。否则「导入整个 music 文件夹」会把 原声\ 下几百 MB 的歌
+        # 再复制一份到根目录，scan_tracks 按文件名去重又把它吞掉——白占磁盘。
+        existing = _existing_audio(ext_dir)
 
         def _copy_one(src_path, src_name):
-            """复制单个音频；返回 1=新导入，0=跳过。"""
+            """复制单个音频；返回写进曲库的文件名，跳过/失败返回 ''。"""
             try:
                 size = os.path.getsize(src_path)
             except Exception:
-                return 0
+                return ""
             if size <= 0:
-                return 0
+                return ""
             base = _clean_audio_name(src_name) or os.path.basename(src_path)
             key = base.casefold()
             if existing.get(key) == size:
-                return 0
+                detail["duplicates"] += 1
+                return ""
             stem, ext = os.path.splitext(base)
             cand, i = base, 2
             while cand.casefold() in existing:
                 cand = "{} ({}){}".format(stem, i, ext)
                 i += 1
             dst = os.path.join(ext_dir, cand)
-            if os.path.abspath(src_path) != os.path.abspath(dst):
-                shutil.copy2(src_path, dst)
+            try:
+                if os.path.abspath(src_path) != os.path.abspath(dst):
+                    shutil.copy2(src_path, dst)
                 try:
                     existing[cand.casefold()] = os.path.getsize(dst)
                 except Exception:
                     existing[cand.casefold()] = size
-            return 1
+            except Exception as e:
+                print("[music_folder] 导入失败:", src_path, e)
+                detail["write_errors"] += 1
+                return ""
+            return cand
 
         for src in paths or []:
             try:
@@ -830,30 +1110,71 @@ class MusicFolderPlayer(QObject):
                 if os.path.isdir(src):
                     stat["folders"] += 1
                     for p in _walk_audio(src):
+                        detail["all_titles"].append(
+                            os.path.splitext(os.path.basename(p))[0])
                         try:
-                            n += _copy_one(p, os.path.basename(p))
+                            name = _copy_one(p, os.path.basename(p))
+                            if name:
+                                n += 1
+                                detail["new_titles"].append(name)
                         except Exception as e:
                             print("[music_folder] 导入失败:", p, e)
                     continue
                 if low.endswith(ZIP_EXTS):
                     stat["zips"] += 1
-                    got, skipped = extract_zip_audio(src, ext_dir)
+                    rep = {}
+                    got, skipped = extract_zip_audio(src, ext_dir, report=rep)
                     n += got
                     stat["skipped"] += skipped
+                    detail["kinds"].append(rep.get("kind", "no_audio"))
+                    detail["new_titles"].extend(rep.get("new_titles") or [])
+                    detail["all_titles"].extend(rep.get("all_titles") or [])
+                    for key, rk in (("duplicates", "duplicates"),
+                                    ("encrypted", "encrypted"),
+                                    ("write_errors", "write_errors"),
+                                    ("nested", "nested"),
+                                    ("nested_got", "nested_got"),
+                                    ("audio_in_archive", "audio")):
+                        detail[key] += int(rep.get(rk) or 0)
+                    detail["unsupported_names"].extend(rep.get("unsupported_names") or [])
+                    if rep.get("kind") == "unsupported":
+                        detail["unsupported"] += 1
+                    elif rep.get("kind") == "bad_zip":
+                        detail["bad"] += 1
+                    continue
+                if any(low.endswith(e) for e in UNSUPPORTED_ARC_EXTS):
+                    # 是压缩包但麟读不了（rar/7z/tar...）——明确记账，面板说人话
+                    stat["unsupported_archives"] += 1
+                    detail["unsupported"] += 1
                     continue
                 if not os.path.isfile(src):
                     continue
                 if not low.endswith(AUDIO_EXTS):
                     stat["skipped"] += 1
                     continue
-                got = _copy_one(src, os.path.basename(src))
-                n += got
-                if not got:
+                detail["all_titles"].append(
+                    os.path.splitext(os.path.basename(src))[0])
+                name = _copy_one(src, os.path.basename(src))
+                if name:
+                    n += 1
+                    detail["new_titles"].append(name)
+                else:
                     stat["skipped"] += 1
             except Exception as e:
                 print("[music_folder] 导入失败:", src, e)
-        self.last_import = dict(stat, files=n)
-        if n:
+        # 用户主动重新导入 = 明确要这些歌回来：回收站里的软删除记录和
+        # 「彻底删除」写下的永久屏蔽都撤掉，再重扫曲库，否则 is_hidden 会
+        # 一直把歌挡在界面外，出现「说库里已经有了、列表却一首都没有」。
+        restored, unblocked, recovered = _restore_trashed_titles(
+            detail["all_titles"])
+        detail["restored"] = restored
+        detail["unblocked"] = unblocked
+        detail["recovered_titles"] = recovered
+        stat["files"] = n
+        self.last_import = dict(stat)
+        detail["reason"] = _import_reason(n, stat, detail)
+        self.last_import_detail = detail
+        if n or detail["restored"]:
             self.restore_all(keep_title=keep)
         return n
     def remove_at(self, idx):

@@ -6,8 +6,9 @@
 - **恢复**：原样回到曲库，文件从来没动过（原来被哪些分类夹收着也一起放回去）；
 - **彻底删除**：真的删掉——「我的导入」的歌连本地文件一起删；内置原声属于
   曲库包（exe 旁 music\原声\，或老版本内嵌在 exe 里），不替用户删文件，只记进
-  屏蔽表，永远不再出现在曲库（重启也不会回来）；想找回来得清掉 trash.json
-  里的屏蔽记录（换个文件夹/换台电脑则天然恢复）。
+  屏蔽表，不再出现在曲库（重启也不会回来）。想找回来有两种：把那些歌重新
+  导入一次（见 unhide，用户主动导入就是明确要它们回来），或清掉 trash.json
+  里的屏蔽记录（换个文件夹/换台电脑也天然恢复）。
 
 数据落在 exe 旁边的 playlist/trash.json，跟便携包一起走，换 exe 也不丢。
 纯 Python、不依赖 Qt，可以单独跑 python trash.py 自测。
@@ -182,6 +183,52 @@ class TrashStore(object):
             self.save()
         return out
 
+    def unhide(self, titles):
+        """用户把这些歌重新导入了：软删除记录和「彻底删除」的屏蔽都撤掉。
+
+        返回 (恢复的回收站条数, 撤销的屏蔽条数, 实际找回的曲名列表)。
+        按曲名匹配（大小写不敏感）、不看来源标签——scan_tracks 用的
+        is_hidden 本来就按曲名兜底，只清精确键会漏掉错标的旧记录。
+
+        语义：重新导入是一次更明确、更晚的主动动作，代表「我要这首歌回来」；
+        否则内置原声被彻底删除时文件其实还在磁盘上，重新导入会被判成
+        「库里已经有了」不收，而曲库又因屏蔽是空的，用户就卡在死循环里。
+        """
+        want = set(str(t).casefold() for t in (titles or []) if t)
+        if not want:
+            return (0, 0, [])
+
+        def _title_of(key):
+            try:
+                return split_key(str(key))[1]
+            except Exception:
+                return str(key)
+
+        keep_items, found_items = [], []
+        names = {}
+        for d in self.items:
+            t = str(d.get("title") or "") or _title_of(d.get("key"))
+            if t.casefold() in want:
+                found_items.append(d["key"])
+                names[t] = True
+            else:
+                keep_items.append(d)
+        keep_blocked, found_blocked = [], []
+        for k in self.blocked:
+            t = _title_of(k)
+            if t.casefold() in want:
+                found_blocked.append(k)
+                names[t] = True
+            else:
+                keep_blocked.append(k)
+        if found_items or found_blocked:
+            self.items = keep_items
+            self.blocked = keep_blocked
+            self._hid = None
+            self._hidt = None
+            self.save()
+        return (len(found_items), len(found_blocked), sorted(names))
+
     def forget(self, keys, blocked_keys=()):
         """把若干首从回收站彻底清掉；blocked_keys 里的键以后永远不再出现。"""
         drop = set(str(k) for k in (keys or []))
@@ -263,6 +310,14 @@ def _self_test():
     st2.forget(["内置|内置曲"], blocked_keys=["内置|内置曲"])
     assert st2.count() == 0 and st2.is_hidden("内置", "内置曲")
     assert os.path.isfile(fake), "数据层不许动文件"
+    # 重新导入 = 明确要回来：软删除记录 + 永久屏蔽一起撤（按曲名，不看来源）
+    st2.add([{"source": "本地", "title": "找回来", "path": fake}])
+    a, b, names = st2.unhide(["找回来", "内置曲", "没删过的歌"])
+    assert (a, b) == (1, 1), (a, b)
+    assert set(names) == {"找回来", "内置曲"}, names
+    assert st2.count() == 0 and st2.blocked == []
+    assert not st2.is_hidden("本地", "找回来") and not st2.is_hidden("内置", "内置曲")
+    assert st2.unhide([])[0] == 0 and st2.unhide(["无关"])[1] == 0
     # 坏文件 / 裸数组容错
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("{not json")

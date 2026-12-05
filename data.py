@@ -5,6 +5,7 @@ import os
 import sys
 import json
 import time   # append_log 用 time.strftime 写时间戳（缺失会导致聊天时崩溃）
+import shutil
 from pathlib import Path
 
 from config import (DEFAULT_ITEMS, DEFAULT_SETTINGS, DEFAULT_README, README_VERSION,
@@ -41,18 +42,52 @@ def resource_path(name):
 
 
 def load_json(name, default):
+    """读 json：主文件坏了先尝试 .bak（save_json 每次都会留一份）。
+
+    以前这里读失败直接返回默认值，economy.json 一旦被写坏，
+    好感度 / 金币 / 心情就一起变成默认值——用户看到的就是「好感度清零」。
+    """
+    path = Path(safe_data_path(name))
+    # utf-8-sig：兼容用户用记事本手改过的 json（Windows 记事本会写 BOM，
+    # 严格 utf-8 解析会直接失败 → 整份设置回落默认，看起来像「数据清零」）。
     try:
-        return json.loads(Path(safe_data_path(name)).read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8-sig"))
     except Exception:
+        for cand in (path.with_name(path.name + ".bak"),):
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8-sig"))
+                print("[数据回退]", name, "←", cand.name)
+                return data
+            except Exception:
+                pass
         return default
 
 
 def save_json(name, obj):
+    """原子写 json：先写 .tmp 再 os.replace，中途被杀也不会留下半截文件。
+
+    替换前把上一份完好文件复制成 .bak，供 load_json 读坏时回退。
+    这两个动作都很小（economy/settings 只有几百字节），不会卡 UI。
+    """
+    path = Path(safe_data_path(name))
+    tmp = path.with_name(path.name + ".tmp")
+    bak = path.with_name(path.name + ".bak")
     try:
-        Path(safe_data_path(name)).write_text(
-            json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        text = json.dumps(obj, ensure_ascii=False, indent=2)
+        tmp.write_text(text, encoding="utf-8")
+        if path.exists():
+            try:
+                shutil.copyfile(str(path), str(bak))
+            except Exception:
+                pass
+        os.replace(str(tmp), str(path))
     except Exception as e:
         print("[保存失败]", name, e)
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
 
 
 def load_memory():

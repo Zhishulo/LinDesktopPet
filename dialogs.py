@@ -7,7 +7,7 @@ import time
 import random
 import shutil
 
-from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QItemSelectionModel
+from PyQt5.QtCore import Qt, pyqtSignal, QTimer, QItemSelectionModel, QEvent
 from PyQt5.QtGui import QPixmap, QPainter, QLinearGradient, QColor, QFont, QCursor
 from PyQt5.QtWidgets import (
     QApplication, QDialog, QLabel, QLineEdit, QPushButton, QHBoxLayout,
@@ -25,7 +25,8 @@ from mood import (MOOD_TYPES, MOOD_TAGS, INTENSITY_NAMES, CRISIS_LINES,
                   mood_name, mood_emoji)
 from assessment import (SCALES, SCALES_BY_KEY, load_assessments,
                         delete_assessment, add_assessment, scales_by_category)
-from music_folder import fmt_ms, external_dir, AUDIO_EXTS, ZIP_EXTS, MODES
+from music_folder import (fmt_ms, external_dir, AUDIO_EXTS, ZIP_EXTS,
+                          UNSUPPORTED_ARC_EXTS, MODES)
 from playlists import (PlaylistStore, SYSTEM_SCOPES, SYS_ALL, SYS_BUILTIN,
                        SYS_EXTERNAL, NAME_MAX, FAV_ID, FAV_NAME, track_key, split_key)
 from trash import TRASH_SCOPE, TRASH_NAME, get_store
@@ -1918,9 +1919,13 @@ class MusicPlayerDialog(QDialog):
 
         # ---- 底部按钮 ----
         bottom = QHBoxLayout()
-        imp_btn = QPushButton("📥 导入音乐")
+        self.imp_btn = QPushButton("📥 导入音乐")
+        imp_btn = self.imp_btn
         imp_btn.setToolTip("可以选音频文件，也可以直接选 zip 压缩包（自动解压）；"
-                           "或者把音频 / zip / 文件夹拖进面板")
+                           "或者把音频 / zip / 文件夹拖进面板；"
+                           "右键还能一次导入整个文件夹")
+        imp_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        imp_btn.customContextMenuRequested.connect(self._import_menu)
         open_btn = QPushButton("📂 打开音乐文件夹")
         self.rm_btn = QPushButton("➖ 移除选中")
         self.restore_btn = QPushButton("♻️ 恢复全部")
@@ -1943,8 +1948,13 @@ class MusicPlayerDialog(QDialog):
 
         # 拖拽导入：把音频 / zip 压缩包 / 文件夹直接拖进面板（2026-11-06）
         self.setAcceptDrops(True)
+        # 歌曲列表 / 分类栏自己会处理内部拖拽调序，外部文件拖到它们上面时事件
+        # 到不了 dialog；装过滤器接住，拖到面板任意位置都能导入。
+        for w in (self.queue, self.nav):
+            w.installEventFilter(self)
         tip = QLabel("内置歌曲在 exe 旁 music\\原声 曲库包里（升级只换 exe，曲库不用重下）；"
-                     "导入的音频 / zip 压缩包 / 文件夹直接拖进面板就会自动收进 exe 旁 music 文件夹，升级也不丢。"
+                     "选 zip 或把音频 / zip / 文件夹拖进面板，麟会自动解压收进「我的导入」并跳过去给你看；"
+                     "zip 里再套 zip 也能拆，rar / 7z 要先解压成普通 zip。"
                      "左侧分类夹存在 exe 旁 playlist 文件夹里，换版本也不丢。"
                      "移出的歌先进「♻ 回收站」，在那儿点「🗑 彻底删除」才是真删。"
                      "标题栏「—」最小化（音乐继续，任务栏召回）；「×」或「关闭」停止播放。")
@@ -1956,7 +1966,7 @@ class MusicPlayerDialog(QDialog):
         self.mode_btn.clicked.connect(self._cycle_mode)
         self.mode_btn.customContextMenuRequested.connect(self._show_mode_menu)
         self.prev_btn.clicked.connect(lambda: self._guard(self.player.previous))
-        self.play_btn.clicked.connect(lambda: self._guard(self.player.toggle))
+        self.play_btn.clicked.connect(self._toggle_play)
         self.next_btn.clicked.connect(lambda: self._guard(self.player.next))
         self.stop_btn.clicked.connect(self._stop_music)
         self.fav_btn.clicked.connect(self._toggle_fav_current)
@@ -2068,13 +2078,68 @@ class MusicPlayerDialog(QDialog):
             self.title_lab.setText("这台电脑放不了歌（缺 QtMultimedia）")
             self.sub_lab.setText("麟会改用八音盒陪你～")
             return
+        empty = self._library_is_empty()
         self._on_track(*self._current_tuple())
+        if empty:
+            # 曲库空时面板也开着：别只留一句「还没有开始播放」，
+            # 直接把「怎么加歌」写在最显眼的地方。
+            self.title_lab.setText("曲库还空着呢～")
+            self.sub_lab.setText("点下面「📥 导入音乐」选音频 / zip，或把歌直接拖进这个面板")
+        self._highlight_import_button(empty)
         self._on_state(self.player.is_playing())
         self._on_mode(self.player.mode_key())
         self.vol_slider.blockSignals(True)
         self.vol_slider.setValue(self.player.volume())
         self.vol_slider.blockSignals(False)
         self.mute_chk.setChecked(self.player.is_muted())
+
+    def _library_is_empty(self):
+        """整个曲库一首歌都没有（不是某一个分类夹暂时为空）。"""
+        try:
+            return self.player is not None and not self.player.library_tracks()
+        except Exception:
+            return False
+
+    def _highlight_import_button(self, empty):
+        """曲库空时把「导入音乐」做成最显眼的那个按钮，加完歌自动恢复原样。"""
+        try:
+            if empty:
+                self.imp_btn.setText("📥 导入音乐（先从这里加歌）")
+                self.imp_btn.setStyleSheet(
+                    "QPushButton{background:#f0c274;color:#3d2b1f;font-weight:bold;"
+                    "border:2px solid #c08b3e;border-radius:5px;padding:4px 10px;}"
+                    "QPushButton:hover{background:#f6d59a;}")
+            else:
+                self.imp_btn.setText("📥 导入音乐")
+                self.imp_btn.setStyleSheet("")
+        except Exception:
+            pass
+
+    def _say_import_hint(self):
+        """空曲库点播放别静默，给一句能照着做的提示。"""
+        msg = "曲库还空着呢～先点「📥 导入音乐」选音频或 zip，麟就能放歌啦"
+        try:
+            say = getattr(self.parent(), "say", None)
+            if callable(say):
+                try:
+                    say(msg, split=False)
+                except TypeError:
+                    say(msg)
+                return
+        except Exception:
+            pass
+        try:
+            self.nav_hint.setText(msg)
+        except Exception:
+            pass
+
+    def _toggle_play(self):
+        if self.player is None:
+            return
+        if self._library_is_empty():
+            self._say_import_hint()
+            return
+        self._guard(self.player.toggle)
 
     def _current_tuple(self):
         try:
@@ -2280,9 +2345,12 @@ class MusicPlayerDialog(QDialog):
             else QAbstractItemView.NoDragDrop)
         tracks = self._view_tracks()
         if not tracks:
-            text = ("回收站是空的～想删的歌先在「全部音乐」里选中，点「➖ 移除选中」"
-                    if self._cur_scope == TRASH_SCOPE
-                    else "该分类暂无音乐，选中歌曲右键即可添加")
+            if self._cur_scope == TRASH_SCOPE:
+                text = "回收站是空的～想删的歌先在「全部音乐」里选中，点「➖ 移除选中」"
+            elif self._library_is_empty():
+                text = "曲库还空着～点「📥 导入音乐」选音频或 zip，或把歌拖进面板"
+            else:
+                text = "该分类暂无音乐，选中歌曲右键即可添加"
             it = QListWidgetItem(text)
             it.setFlags(Qt.NoItemFlags)
             it.setForeground(QColor("#a8845c"))
@@ -2453,22 +2521,41 @@ class MusicPlayerDialog(QDialog):
         self._say(msg)
 
     def _import_music(self):
-        """「📥 导入音乐」：音频文件、zip 压缩包都能选（拖拽见 _accept_import）。"""
+        """「📥 导入音乐」：音频 / zip 压缩包都能选（文件夹见按钮右键菜单）。"""
         audio = " ".join("*" + e for e in AUDIO_EXTS)
         zips = " ".join("*" + e for e in ZIP_EXTS)
+        others = " ".join("*" + e for e in UNSUPPORTED_ARC_EXTS)
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择要导入的音乐（音频或 zip 压缩包）", "",
-            "音频或压缩包 ({} {});;音频文件 ({});;压缩包 ({});;所有文件 (*.*)".format(
-                audio, zips, audio, zips))
+            self, "选择要导入的音乐（音频 / zip 压缩包）", "",
+            "音频或压缩包 ({} {});;音频文件 ({});;zip 压缩包 ({});;"
+            "其它压缩包（需先解压） ({});;所有文件 (*.*)".format(
+                audio, zips, audio, zips, others))
         if not paths:
             return
         self._accept_import(paths)
 
-    def _accept_import(self, paths):
-        """导入的真正入口：音频 / zip 压缩包 / 文件夹都走这里，导入后给一句人话。
+    def _import_menu(self, pos):
+        """导入按钮右键：除了选文件，还能直接选整个文件夹（不用一个一个挑）。"""
+        menu = QMenu(self)
+        a_files = menu.addAction("📥 选音频 / zip 压缩包")
+        a_dir = menu.addAction("📁 选整个文件夹（自动找出里面的歌）")
+        act = menu.exec_(self.imp_btn.mapToGlobal(pos))
+        if act is a_files:
+            self._import_music()
+        elif act is a_dir:
+            self._import_folder()
 
-        zip 会在 music 文件夹里自动解压（面板不用管目录结构），文件夹会递归
-        找里面的音频；结果摘要来自 player.last_import（files/zips/folders/skipped）。
+    def _import_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "选一个装着歌的文件夹", "")
+        if d:
+            self._accept_import([d])
+
+    def _accept_import(self, paths):
+        """导入的真正入口：音频 / 压缩包 / 文件夹都走这里。
+
+        导入后把列表切到看得见新歌的分类并高亮——以前停在回收站或别的分类夹时，
+        歌其实已经进曲库了，用户却以为「没导入」。失败时按内核给出的原因说清楚
+        卡在哪，不再把所有失败都归成「没找到音乐」。
         """
         if not paths or self.player is None:
             return
@@ -2478,18 +2565,86 @@ class MusicPlayerDialog(QDialog):
             print("[dialogs] 导入音乐失败:", e)
             return
         stat = getattr(self.player, "last_import", None) or {}
+        detail = getattr(self.player, "last_import_detail", None) or {}
         zips = int(stat.get("zips") or 0)
         folders = int(stat.get("folders") or 0)
-        # 导入会重扫曲库并退回全库范围，把当前分类夹重新套回去
+        reason = detail.get("reason") or ("ok" if n else "no_input")
+        new_titles = set(os.path.splitext(t)[0] for t in detail.get("new_titles") or [])
+        restored = int(detail.get("restored") or 0)
+        # 找回的歌本来被屏蔽、不在 new_titles 里，也要能选中滚到眼前
+        recovered = set(detail.get("recovered_titles") or [])
+
         try:
-            self._fill_nav()
-            self._select_scope(self._cur_scope)
+            self._reveal_imported(n, new_titles, restored, recovered)
         except Exception as e:
             print("[dialogs] 导入后刷新列表失败:", e)
         win = self.parent()
         say = getattr(win, "say", None)
         if not callable(say):
             return
+        msg = self._import_message(n, reason, stat, detail, zips, folders)
+        try:
+            say(msg, split=False)
+        except TypeError:
+            say(msg)
+
+    def _reveal_imported(self, n, new_titles, restored=0, recovered_titles=None):
+        """把列表切到看得见新歌的分类，再把第一首新歌滚到眼前。"""
+        cur = self._cur_scope
+        if not n:
+            # 找回来的歌多半标「内置」，切「全部音乐」才看得见；
+            # 停在回收站时也必须切走（那儿永远看不到刚发生的事）。
+            if restored or cur == TRASH_SCOPE:
+                self._select_scope(SYS_ALL)
+            else:
+                self._fill_nav()
+                self._refresh_all()
+            if restored:
+                # 一首都没「新写入」也可能是全部找回（文件其实一直在），
+                # 这时只靠 new_titles 会什么都高亮不了，用户还以为没变化。
+                self._highlight_imported(
+                    set(recovered_titles or []) | set(new_titles or []))
+            return
+        lib = self.player.library_tracks() or []
+        local = [t for t in lib if t[1] in new_titles and t[2] == "本地"]
+        # 新歌都标「本地」就进「我的导入」；否则留「全部音乐」，免得没装曲库包
+        # 时新歌被算「内置」、切过去反而是空的
+        target = SYS_EXTERNAL if local and len(local) >= len(new_titles) else SYS_ALL
+        if cur == TRASH_SCOPE or self._is_user_scope(cur) or cur != target:
+            self._select_scope(target)
+        else:
+            self._fill_nav()
+            self._refresh_all()
+        self._highlight_imported(new_titles)
+
+    def _highlight_imported(self, new_titles):
+        """选中并滚到第一首新歌；搜索框有残留关键字时先清掉，否则新歌被过滤。"""
+        if not new_titles:
+            return
+        try:
+            self.search.clear()
+        except Exception:
+            pass
+        for i in range(self.queue.count()):
+            it = self.queue.item(i)
+            if it is None:
+                continue
+            key = it.data(Qt.UserRole + 2)
+            if not key:
+                continue
+            try:
+                title = split_key(str(key))[1]
+            except Exception:
+                continue
+            if title in new_titles:
+                self.queue.setCurrentItem(it)
+                self.queue.scrollToItem(it)
+                break
+        self._apply_filter(self.search.text() or "")
+
+    @staticmethod
+    def _import_message(n, reason, stat, detail, zips, folders):
+        """按真实结果给台词；成功文案保持旧版，回归探针直接认这几句。"""
         if n:
             if zips:
                 msg = "麟从压缩包里解出 {} 首歌，收进曲库啦～马上就能听！".format(n)
@@ -2497,14 +2652,31 @@ class MusicPlayerDialog(QDialog):
                 msg = "麟把文件夹里的 {} 首歌收进曲库啦～马上就能听！".format(n)
             else:
                 msg = "麟把 {} 首歌收进曲库啦～马上就能听！".format(n)
-        elif zips:
-            msg = "这个压缩包里麟没找到能听的音乐（里面要有 mp3 / flac / wav 这些哦）"
-        else:
-            msg = "唔…这些文件麟收不进来（要音频文件、zip 压缩包或者文件夹哦）"
-        try:
-            say(msg, split=False)
-        except TypeError:
-            say(msg)
+            if detail.get("nested_got"):
+                msg += "（里面套着的 {} 首也一并拆出来了）".format(detail["nested_got"])
+            if detail.get("restored"):
+                msg += "（还顺手把之前删掉的 {} 首找回来了）".format(detail["restored"])
+            return msg
+        if reason == "restored":
+            extra = ""
+            if detail.get("unblocked"):
+                extra = "（其中 {} 首之前被「🗑 彻底删除」，这回也一起找回来了）".format(
+                    detail["unblocked"])
+            return ("这些歌之前在「♻ 回收站」里（或被删掉了），麟顺手把它们找回来啦～"
+                    "在「全部音乐」里就能看到" + extra)
+        if reason == "write_error":
+            return "呀…音乐文件夹写不进去，歌没收成。把麟（exe）挪到桌面之类能写的文件夹里，再试一次？"
+        if reason == "encrypted":
+            return "这个压缩包加了密码，麟打不开～先在电脑上解压出来，再把歌或整个文件夹拖进来吧"
+        if reason == "unsupported":
+            return "这是 rar / 7z 之类的压缩包，麟还拆不开…先解压成 mp3，或者重新压成普通 zip 就好啦"
+        if reason == "bad_zip":
+            return "这个压缩包好像坏了（或者不是真的 zip），麟没能打开…换一个试试？"
+        if reason == "duplicates_only":
+            return "这些歌曲库里已经有了，麟就没重复收～在「全部音乐」里能找到它们"
+        if reason == "no_audio":
+            return "这个压缩包里麟没找到能听的音乐（里面要有 mp3 / flac / wav 这些哦）"
+        return "唔…这些文件麟收不进来（要音频文件、zip 压缩包或者文件夹哦）"
 
     @staticmethod
     def _drop_paths(ev):
@@ -2541,6 +2713,29 @@ class MusicPlayerDialog(QDialog):
             return
         ev.acceptProposedAction()
         self._accept_import(paths)
+
+    def eventFilter(self, obj, ev):
+        """歌曲列表 / 分类栏自己要处理内部拖拽调序，外部文件拖拽交给面板导入。
+
+        没有这层时，把 zip 拖到「歌名列表」上会被 QListWidget 吃掉，
+        dialog 的 dropEvent 收不到，用户会觉得「拖进去没反应」。
+        内部拖拽的 mimeData 没有本地 url，会被放行照常调序。
+        """
+        try:
+            t = ev.type()
+            if t in (QEvent.DragEnter, QEvent.DragMove):
+                if self._drop_paths(ev):
+                    ev.acceptProposedAction()
+                    return True
+            elif t == QEvent.Drop:
+                paths = self._drop_paths(ev)
+                if paths:
+                    ev.acceptProposedAction()
+                    self._accept_import(paths)
+                    return True
+        except Exception:
+            pass
+        return super().eventFilter(obj, ev)
 
     def _open_folder(self):
         try:

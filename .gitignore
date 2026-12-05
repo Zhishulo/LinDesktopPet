@@ -31,3 +31,14 @@ memory_log/
 # 曲库（72 首用户 mp3，约 251MB，随 exe 打包/随文件夹分发，不进 git）
 /music/
 LinDesktopPet.zip
+
+# 测试与质量脚本（含本机绝对路径，不进开源仓库）
+_qa/
+playlist/
+原声曲库.zip
+原声/
+crash.log
+*.log
+*.bak
+readme_旧版_*.md
+*.tmp
