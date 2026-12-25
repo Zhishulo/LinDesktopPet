@@ -252,9 +252,9 @@ DEFAULT_README = """# 麟的桌宠 · 使用说明书
 
 ## 开源协议
 
-本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 开源，完整协议见 [LICENSE](LICENSE)。
+本项目自有代码采用 **MIT + NO CLAUDE License（MITNC-1.0）** 开源，完整协议见 [LICENSE](LICENSE)。
 
-> 致谢：心理评测的题目数据整理自开源项目 [ClouderyStudio/psychology](https://github.com/ClouderyStudio/psychology)（AGPL-3.0）及公开心理量表，仅用于本地自评参考，不构成医疗诊断建议。若您使用本项目的任何代码或题库，请同样遵循 AGPL-3.0 开源。
+> 致谢：心理评测的题目数据整理自开源项目 [ClouderyStudio/psychology](https://github.com/ClouderyStudio/psychology)（AGPL-3.0）及公开心理量表，仅用于本地自评参考，不构成医疗诊断建议。心理评测题库（`scales_data.py` 等衍生数据）仍遵循 AGPL-3.0，许可证全文见 [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)；若您使用该题库，请同样遵循 AGPL-3.0 开源。
 
 ## 右键菜单
 - 💬 对话：说话 / 角色介绍 / 历史记录 / 人设设置 / 御主档案 / 记忆日志 / 记忆回顾
@@ -577,7 +577,7 @@ DEFAULT_README = """# 麟的桌宠 · 使用说明书
 
 # 说明书版本：内容有更新时 bump 一下，启动时会把旧 readme.md 备份成 readme_旧版_*.md 再写新的
 # （帮助窗口是实时读 readme.md 的，不刷新的话老用户永远看不到更新记录）
-README_VERSION = "2026-12-01-awake"
+README_VERSION = "2026-12-25-mitnc"
 # Open-Meteo 天气代码 → 中文（备用天气源）
 WEATHER_CODE = {
     0: "晴", 1: "晴间多云", 2: "多云", 3: "阴",

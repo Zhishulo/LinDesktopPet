@@ -4,9 +4,9 @@
 
 ## 开源协议
 
-本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 开源，完整协议见 [LICENSE](LICENSE)。
+本项目自有代码采用 **MIT + NO CLAUDE License（MITNC-1.0）** 开源，完整协议见 [LICENSE](LICENSE)。
 
-> 致谢：心理评测的题目数据整理自开源项目 [ClouderyStudio/psychology](https://github.com/ClouderyStudio/psychology)（AGPL-3.0）及公开心理量表，仅用于本地自评参考，不构成医疗诊断建议。若您使用本项目的任何代码或题库，请同样遵循 AGPL-3.0 开源。
+> 致谢：心理评测的题目数据整理自开源项目 [ClouderyStudio/psychology](https://github.com/ClouderyStudio/psychology)（AGPL-3.0）及公开心理量表，仅用于本地自评参考，不构成医疗诊断建议。心理评测题库（`scales_data.py` 等衍生数据）仍遵循 AGPL-3.0，许可证全文见 [LICENSES/AGPL-3.0.txt](LICENSES/AGPL-3.0.txt)；若您使用该题库，请同样遵循 AGPL-3.0 开源。
 
 ## 右键菜单
 - 💬 对话：说话 / 角色介绍 / 历史记录 / 人设设置 / 御主档案 / 记忆日志 / 记忆回顾
